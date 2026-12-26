@@ -8,9 +8,6 @@ const WebSocket = require("ws");
 const GATEWAY_URL =
     "wss://gateway.discord.gg/?v=10&encoding=json";
 
-const API =
-    "https://discord.com/api/v10";
-
 let config = {};
 let botConfigs = new Map();
 const bots = new Map();
@@ -109,8 +106,6 @@ function loadEnv() {
 
     config = nextConfig;
     botConfigs = nextBots;
-
-    return nextBots;
 }
 
 
@@ -179,11 +174,11 @@ class BotConnection {
         try {
             this.setStatus("starting");
 
-            this.reconnectDelay = 1000;
-
             this.connectGateway();
 
         } catch (error) {
+            this.connecting = false;
+
             this.log(`Start failed: ${error.message}`);
 
             this.setStatus("retrying");
@@ -437,12 +432,6 @@ class BotConnection {
 
                 break;
 
-            case "VOICE_SERVER_UPDATE":
-
-                this.log("VOICE_SERVER_UPDATE received.");
-
-                break;
-
             default:
                 break;
         }
@@ -468,7 +457,7 @@ class BotConnection {
             return;
         }
 
-        this.log("Voice disconnected. Rejoining in 3 seconds...");
+        this.log("Voice disconnected. Rejoining in 100ms...");
 
         this.voiceRejoinTimer = setTimeout(() => {
             this.voiceRejoinTimer = null;
@@ -650,6 +639,23 @@ class BotConnection {
 
             if (this.stopping || shuttingDown) return;
 
+            const fatalCodes = [
+                4004,
+                4010,
+                4011,
+                4012,
+                4013,
+                4014
+            ];
+
+            if (fatalCodes.includes(code)) {
+                this.setStatus("error");
+
+                this.log(`Fatal Gateway close code ${code}. Automatic reconnect disabled.`);
+
+                return;
+            }
+
             this.setStatus("disconnected");
 
             this.scheduleReconnect();
@@ -679,10 +685,19 @@ class BotConnection {
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
 
-            if (!this.stopping && !shuttingDown) {
-                this.connectGateway();
-            }
+            if (this.stopping || shuttingDown) return;
 
+            try {
+                this.connectGateway();
+            } catch (error) {
+                this.connecting = false;
+
+                this.log(`Reconnect failed: ${error.message}`);
+
+                this.setStatus("reconnecting");
+
+                this.scheduleReconnect();
+            }
         }, delay);
 
         this.reconnectDelay = Math.min(
@@ -834,10 +849,7 @@ function startBots(ids) {
         if (bots.has(id)) {
             const existing = bots.get(id);
 
-            if (
-                existing.status !== "stopped" &&
-                existing.status !== "login_failed"
-            ) {
+            if (existing.status !== "stopped") {
                 log(`Bot ${id} is already running.`);
                 continue;
             }
@@ -932,81 +944,6 @@ function restartBots(ids) {
 }
 
 /* ============================================
-   RELOAD ENV
-============================================ */
-
-function reloadEnv() {
-    try {
-        const oldConfigs = botConfigs;
-        const oldConfig = config;
-
-        loadEnv();
-
-        log("Environment configuration reloaded.");
-
-        if (oldConfig.guildId !== config.guildId) {
-            log("GUILD_ID changed. Active connections will restart.");
-        }
-
-        for (const [id, instance] of bots) {
-            const next = botConfigs.get(id);
-            const previous = oldConfigs.get(id);
-
-            // Bot removed from .env
-            if (!next) {
-                log(`Bot ${id}: removed from .env. Stopping.`);
-
-                instance.stop();
-                bots.delete(id);
-
-                continue;
-            }
-
-            const tokenChanged =
-                !previous ||
-                previous.token !== next.token;
-
-            const channelChanged =
-                !previous ||
-                previous.channelId !== next.channelId;
-
-            const guildChanged =
-                oldConfig.guildId !== config.guildId;
-
-            instance.token = next.token;
-
-            if (channelChanged) {
-                instance.channelId = next.channelId;
-
-                log(
-                    `Bot ${id}: channel updated to ${next.channelId}`
-                );
-            }
-
-            if (tokenChanged || guildChanged) {
-                log(
-                    `Bot ${id}: credentials/config changed. Restarting.`
-                );
-
-                instance.restart();
-
-            } else if (channelChanged) {
-                instance.changeChannel(next.channelId);
-            }
-        }
-
-        log(
-            `Configured bots: ${[...botConfigs.keys()].join(", ") || "none"}`
-        );
-
-        log("reloadenv completed.");
-
-    } catch (error) {
-        log(`reloadenv failed: ${error.message}`);
-    }
-}
-
-/* ============================================
    STATUS
 ============================================ */
 
@@ -1021,7 +958,9 @@ function showStatus(output = console.log) {
         output("No bots configured.");
     }
 
-    for (const [id, config] of botConfigs) {
+    for (const [id, config] of [...botConfigs].sort(
+        (a, b) => Number(a[0]) - Number(b[0])
+    )) {
         const instance = bots.get(id);
 
         const status = instance
@@ -1064,9 +1003,6 @@ Commands:
   restart <bot id...>
       Restart selected WebSockets.
 
-  reloadenv
-      Reload .env configuration.
-
   status
       Show WebSocket status and channel IDs.
 
@@ -1088,8 +1024,6 @@ Examples:
 
   restart 01
   restart 01 02 03
-
-  reloadenv
 
   status
 `);
@@ -1178,10 +1112,6 @@ function handleCommand(input, output = log) {
             restartBots(parts);
             break;
         }
-
-        case "reloadenv":
-            reloadEnv();
-            break;
 
         case "status":
             showStatus(output);
